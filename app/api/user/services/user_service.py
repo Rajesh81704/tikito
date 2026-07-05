@@ -219,28 +219,62 @@ def book_slot(data: dict, current_user: dict) -> dict:
     from datetime import date
     conn = get_connection()
     try:
-        slot_id = data.get("slot_id")
+        slot_ids = data.get("slot_ids", [])
         user_id = current_user.get("sub")
-
-        slot = conn.execute(
-            text("SELECT slot_id, turf_ground_id FROM turf_slots WHERE slot_id = :slot_id"),
-            {"slot_id": slot_id}
-        ).fetchone()
-        if not slot:
-            raise Exception("Slot not found")
-
-        result = conn.execute(
-            text("""
-                INSERT INTO bookings (slot_id, user_id, booking_date, booking_status, is_available, payment_status)
-                VALUES (:slot_id, :user_id, :booking_date, 'PENDING', true, 'PENDING')
-                RETURNING booking_id
+        
+        if not slot_ids:
+            raise Exception("No slot IDs provided")
+        
+        # Validate all slots exist
+        slot_placeholders = ", ".join([f":slot_id_{i}" for i in range(len(slot_ids))])
+        slot_params = {f"slot_id_{i}": slot_id for i, slot_id in enumerate(slot_ids)}
+        
+        slots = conn.execute(
+            text(f"""
+                SELECT slot_id, turf_ground_id FROM turf_slots 
+                WHERE slot_id IN ({slot_placeholders})
             """),
-            {"slot_id": slot_id, "user_id": user_id, "booking_date": date.today()}
-        )
-        booking_id = result.fetchone()[0]
+            slot_params
+        ).fetchall()
+        
+        if len(slots) != len(slot_ids):
+            raise Exception("One or more slots not found")
+        
+        # Check if any slots are already booked (PENDING or CONFIRMED)
+        booked_slots = conn.execute(
+            text(f"""
+                SELECT b.slot_id FROM bookings b
+                WHERE b.slot_id IN ({slot_placeholders})
+                AND b.booking_status IN ('PENDING', 'CONFIRMED')
+            """),
+            slot_params
+        ).fetchall()
+        
+        if booked_slots:
+            booked_ids = [str(b[0]) for b in booked_slots]
+            raise Exception(f"Slots already booked: {', '.join(booked_ids)}")
+        
+        # Create bookings for all slots
+        booking_ids = []
+        for slot_id in slot_ids:
+            result = conn.execute(
+                text("""
+                    INSERT INTO bookings (slot_id, user_id, booking_date, booking_status, is_available, payment_status)
+                    VALUES (:slot_id, :user_id, :booking_date, 'PENDING', true, 'PENDING')
+                    RETURNING booking_id
+                """),
+                {"slot_id": slot_id, "user_id": user_id, "booking_date": date.today()}
+            )
+            booking_id = result.fetchone()[0]
+            booking_ids.append(str(booking_id))
+        
         conn.commit()
 
-        return {"booking_id": str(booking_id), "message": "Slot booked successfully"}
+        return {
+            "booking_ids": booking_ids, 
+            "message": f"{len(booking_ids)} slot(s) booked successfully",
+            "total_slots": len(booking_ids)
+        }
 
     except Exception as e:
         conn.rollback()

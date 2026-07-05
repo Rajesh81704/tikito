@@ -60,7 +60,7 @@ class GroundResponseSchema(BaseModel):
 
 
 class BookSlotSchema(BaseModel):
-    slot_id: str
+    slot_ids: list[str] = Field(..., min_items=1, description="List of slot IDs to book")
 
 @router.post("/sign-up", status_code=201)
 def sign_up(data: CreateUser):
@@ -83,7 +83,7 @@ def get_available_slots(turf_ground_id: str):
     return user_service.get_available_slots(turf_ground_id)
 
 class VerifyPaymentSchema(BaseModel):
-    booking_id: str
+    booking_ids: list[str] = Field(..., min_items=1, description="All booking IDs belonging to this order")
     razorpay_order_id: str
     razorpay_payment_id: str
     razorpay_signature: str
@@ -92,9 +92,13 @@ class VerifyPaymentSchema(BaseModel):
 def book_slot(data: BookSlotSchema, current_user: dict = Depends(get_current_user)):
     return user_service.book_slot(data.model_dump(), current_user)
 
+class CreatePaymentOrderSchema(BaseModel):
+    booking_ids: list[str] = Field(..., min_items=1, description="List of booking IDs to pay for")
+    callback_url: str | None = None
+
 @router.post("/payment/create-order")
-def create_payment_order(booking_id: str, callback_url: str = None, current_user: dict = Depends(get_current_user)):
-    return payment_service.create_order(booking_id, callback_url)
+def create_payment_order(data: CreatePaymentOrderSchema, current_user: dict = Depends(get_current_user)):
+    return payment_service.create_order(data.booking_ids, data.callback_url)
 
 @router.post("/payment/verify")
 def verify_payment(data: VerifyPaymentSchema):

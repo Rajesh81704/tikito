@@ -15,41 +15,60 @@ RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", RAZORPAY_KEY_SECR
 client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
 
-def create_order(booking_id: str, callback_url: str = None) -> dict:
+def create_order(booking_ids: list[str], callback_url: str = None) -> dict:
+    """Create a single consolidated Razorpay order for one or more bookings."""
     conn = get_connection()
     try:
-        booking = conn.execute(
-            text("""
+        if not booking_ids:
+            raise Exception("No booking IDs provided")
+
+        # Build parameterised IN clause
+        placeholders = ", ".join([f":bid_{i}" for i in range(len(booking_ids))])
+        params = {f"bid_{i}": bid for i, bid in enumerate(booking_ids)}
+
+        bookings = conn.execute(
+            text(f"""
                 SELECT b.booking_id, s.price
                 FROM bookings b
                 JOIN turf_slots s ON s.slot_id = b.slot_id
-                WHERE b.booking_id = :booking_id
+                WHERE b.booking_id IN ({placeholders})
             """),
-            {"booking_id": booking_id}
-        ).fetchone()
+            params
+        ).fetchall()
 
-        if not booking:
-            raise Exception("Booking not found")
+        if not bookings:
+            raise Exception("No bookings found")
 
-        amount_paise = int(float(booking.price) * 100)
+        if len(bookings) != len(booking_ids):
+            raise Exception("One or more bookings not found")
+
+        # Sum all slot prices into one consolidated amount
+        total_amount_paise = int(sum(float(b.price) for b in bookings) * 100)
+
+        # Use a comma-joined receipt (truncated to 40 chars for Razorpay limit)
+        receipt = ",".join(booking_ids)[:40]
+
         order = client.order.create({
-            "amount": amount_paise,
+            "amount": total_amount_paise,
             "currency": "INR",
-            "receipt": booking_id,
+            "receipt": receipt,
             "payment_capture": 1
         })
 
-        conn.execute(
-            text("UPDATE bookings SET razorpay_order_id = :order_id WHERE booking_id = :booking_id"),
-            {"order_id": order["id"], "booking_id": booking_id}
-        )
+        # Stamp every booking with the same Razorpay order ID
+        for bid in booking_ids:
+            conn.execute(
+                text("UPDATE bookings SET razorpay_order_id = :order_id WHERE booking_id = :booking_id"),
+                {"order_id": order["id"], "booking_id": bid}
+            )
         conn.commit()
 
         result = {
             "order_id": order["id"],
-            "amount": amount_paise,
+            "amount": total_amount_paise,
             "currency": "INR",
-            "booking_id": booking_id,
+            # Return all booking IDs so the client can pass them back at verify time
+            "booking_ids": booking_ids,
             "key": RAZORPAY_KEY_ID,
         }
 
@@ -62,12 +81,13 @@ def create_order(booking_id: str, callback_url: str = None) -> dict:
 
 
 def verify_payment(data: dict) -> dict:
-    booking_id = data.get("booking_id")
-    razorpay_order_id = data.get("razorpay_order_id")
+    """Verify Razorpay signature and confirm ALL bookings that share the order ID."""
+    booking_ids        = data.get("booking_ids", [])
+    razorpay_order_id  = data.get("razorpay_order_id")
     razorpay_payment_id = data.get("razorpay_payment_id")
     razorpay_signature = data.get("razorpay_signature")
 
-    print(f"[PAYMENT VERIFY] booking_id={booking_id}")
+    print(f"[PAYMENT VERIFY] booking_ids={booking_ids}")
     print(f"[PAYMENT VERIFY] order_id={razorpay_order_id}")
     print(f"[PAYMENT VERIFY] payment_id={razorpay_payment_id}")
     print(f"[PAYMENT VERIFY] signature={razorpay_signature}")
@@ -86,23 +106,29 @@ def verify_payment(data: dict) -> dict:
         print(f"[PAYMENT VERIFY] SIGNATURE MISMATCH - REJECTING")
         raise Exception("Invalid payment signature")
 
-    print(f"[PAYMENT VERIFY] SIGNATURE VALID - CONFIRMING BOOKING")
+    print(f"[PAYMENT VERIFY] SIGNATURE VALID - CONFIRMING ALL BOOKINGS FOR ORDER {razorpay_order_id}")
+
     conn = get_connection()
     try:
+        # Confirm every booking that belongs to this Razorpay order
         conn.execute(
             text("""
                 UPDATE bookings
                 SET razorpay_payment_id = :payment_id,
-                    payment_status = 'PAID',
-                    booking_status = 'CONFIRMED',
-                    is_available = false
-                WHERE booking_id = :booking_id
+                    payment_status      = 'PAID',
+                    booking_status      = 'CONFIRMED',
+                    is_available        = false
+                WHERE razorpay_order_id = :order_id
             """),
-            {"payment_id": razorpay_payment_id, "booking_id": booking_id}
+            {"payment_id": razorpay_payment_id, "order_id": razorpay_order_id}
         )
         conn.commit()
-        print(f"[PAYMENT VERIFY] BOOKING {booking_id} CONFIRMED")
-        return {"message": "Payment verified and booking confirmed", "booking_id": booking_id}
+        print(f"[PAYMENT VERIFY] ALL BOOKINGS FOR ORDER {razorpay_order_id} CONFIRMED")
+        return {
+            "message": "Payment verified and all bookings confirmed",
+            "booking_ids": booking_ids,
+            "razorpay_order_id": razorpay_order_id,
+        }
     except Exception as e:
         conn.rollback()
         raise e
